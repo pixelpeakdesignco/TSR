@@ -26,6 +26,11 @@ import Observation
 import AVFoundation
 import ActivityKit
 import AppIntents
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 #if WIDGET_EXTENSION
 import WidgetKit
 #endif
@@ -33,7 +38,7 @@ import WidgetKit
 // MARK: - 1. Shared ActivityKit Attributes (Main App + Dynamic Island Widget)
 
 /// Represents the active musical session displayed in the Dynamic Island & Lock Screen.
-public enum SoundRoomSessionMode: String, Codable, Hashable, Sendable {
+nonisolated public enum SoundRoomSessionMode: String, Codable, Hashable, Sendable {
     case openMic = "Open Mic"
     case practice = "Practice Room"
     case collab = "Collab Sync"
@@ -61,11 +66,19 @@ public enum SoundRoomSessionMode: String, Codable, Hashable, Sendable {
         case .collab: return Color(red: 0.06, green: 0.73, blue: 0.51) // Mint
         }
     }
+
+    var urlSlug: String {
+        switch self {
+        case .openMic: return "openmic"
+        case .practice: return "practice"
+        case .collab: return "collab"
+        }
+    }
 }
 
 /// Shared ActivityKit definition that drives Dynamic Island and Lock Screen Live Activities.
-public struct SoundRoomActivityAttributes: ActivityAttributes, Sendable {
-    public struct ContentState: Codable, Hashable, Sendable {
+nonisolated public struct SoundRoomActivityAttributes: ActivityAttributes, Sendable {
+    nonisolated public struct ContentState: Codable, Hashable, Sendable {
         public var mode: SoundRoomSessionMode
         public var title: String
         public var subtitle: String
@@ -119,8 +132,8 @@ extension Notification.Name {
 }
 
 /// Toggles playback or Open Mic pause directly from the Dynamic Island or Lock Screen.
-public struct ToggleSessionPauseIntent: LiveActivityIntent {
-    public static var title: LocalizedStringResource = "Pause or Resume Sound Room Session"
+nonisolated public struct ToggleSessionPauseIntent: LiveActivityIntent {
+    public static let title: LocalizedStringResource = "Pause or Resume Sound Room Session"
     public init() {}
 
     public func perform() async throws -> some IntentResult {
@@ -137,8 +150,8 @@ public struct ToggleSessionPauseIntent: LiveActivityIntent {
 }
 
 /// Toggles microphone / playback mute from the expanded Dynamic Island.
-public struct ToggleSessionMuteIntent: LiveActivityIntent {
-    public static var title: LocalizedStringResource = "Mute or Unmute Sound Room Session"
+nonisolated public struct ToggleSessionMuteIntent: LiveActivityIntent {
+    public static let title: LocalizedStringResource = "Mute or Unmute Sound Room Session"
     public init() {}
 
     public func perform() async throws -> some IntentResult {
@@ -155,8 +168,8 @@ public struct ToggleSessionMuteIntent: LiveActivityIntent {
 }
 
 /// Sends constructive applause to an active Open Mic stage right from the Dynamic Island.
-public struct SendOpenMicApplauseIntent: LiveActivityIntent {
-    public static var title: LocalizedStringResource = "Send Open Mic Applause"
+nonisolated public struct SendOpenMicApplauseIntent: LiveActivityIntent {
+    public static let title: LocalizedStringResource = "Send Open Mic Applause"
     public init() {}
 
     public func perform() async throws -> some IntentResult {
@@ -173,8 +186,8 @@ public struct SendOpenMicApplauseIntent: LiveActivityIntent {
 }
 
 /// Ends all active Sound Room Live Activities cleanly.
-public struct EndSoundRoomSessionIntent: LiveActivityIntent {
-    public static var title: LocalizedStringResource = "End Sound Room Live Activity"
+nonisolated public struct EndSoundRoomSessionIntent: LiveActivityIntent {
+    public static let title: LocalizedStringResource = "End Sound Room Live Activity"
     public init() {}
 
     public func perform() async throws -> some IntentResult {
@@ -211,7 +224,7 @@ struct SoundRoomLiveActivityWidget: Widget {
             let state = context.state
             let accent = state.mode.accentColor
 
-            DynamicIsland {
+            return DynamicIsland {
                 // EXPANDED LEADING: Session icon badge
                 DynamicIslandExpandedRegion(.leading) {
                     ZStack {
@@ -359,7 +372,8 @@ struct SoundRoomLiveActivityWidget: Widget {
                     } else {
                         Text(state.startedAt, style: .timer)
                             .font(.caption2.weight(.semibold).monospacedDigit())
-                            .frame(maxWidth: 42)
+                            .multilineTextAlignment(.trailing)
+                            .frame(maxWidth: 44)
                     }
                 }
                 .padding(.trailing, 4)
@@ -368,7 +382,7 @@ struct SoundRoomLiveActivityWidget: Widget {
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(accent)
             }
-            .widgetURL(URL(string: "thesoundroom://session/\(state.mode.rawValue)"))
+            .widgetURL(URL(string: "thesoundroom://session/\(state.mode.urlSlug)"))
             .keylineTint(accent)
         }
     }
@@ -647,66 +661,101 @@ enum ArcadeGameKind: String, CaseIterable, Identifiable {
 
 // MARK: - 6. Native AVAudioEngine Synthesizer (Zero External Audio Files Needed)
 
-/// Lightweight real-time synthesizer using AVAudioEngine so Practice Room, Lessons,
-/// Open Mic, and Arcade produce clean audio immediately in Xcode Simulator or iPhone.
-final class SoundRoomAudioEngine: @unchecked Sendable {
-    private let engine = AVAudioEngine()
-    private var sourceNode: AVAudioSourceNode?
-    private var currentFrequency: Double = 0
+/// Thread-safe render state shared with the real-time AVAudioSourceNode callback (Swift 6 safe).
+nonisolated final class AudioSynthRenderState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var frequency: Double = 0
     private var amplitude: Double = 0
     private var phase: Double = 0
+
+    func trigger(frequency: Double) {
+        lock.lock()
+        self.frequency = frequency
+        self.amplitude = 0.85
+        lock.unlock()
+    }
+
+    func nextSample(sampleRate: Double) -> Float {
+        lock.lock()
+        let freq = frequency
+        var amp = amplitude
+        var ph = phase
+        let phaseIncrement = (2.0 * Double.pi * freq) / sampleRate
+        let value = Float(sin(ph) * amp * 0.35)
+        ph += phaseIncrement
+        if ph >= 2.0 * Double.pi { ph -= 2.0 * Double.pi }
+        amp *= 0.99985
+        if amp < 0.0005 { amp = 0 }
+        amplitude = amp
+        phase = ph
+        lock.unlock()
+        return value
+    }
+}
+
+/// Lightweight real-time synthesizer using AVAudioEngine so Practice Room, Lessons,
+/// Open Mic, and Arcade produce clean audio immediately in Xcode Simulator or iPhone.
+nonisolated final class SoundRoomAudioEngine: @unchecked Sendable {
+    private let engine = AVAudioEngine()
+    private var sourceNode: AVAudioSourceNode?
+    private let renderState = AudioSynthRenderState()
+    private let audioQueue = DispatchQueue(label: "com.thesoundroom.audioEngine", qos: .userInitiated)
     private var isStarted = false
-    private let lock = NSLock()
+    private var isStarting = false
 
     func startIfNeeded() {
-        guard !isStarted else { return }
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try session.setActive(true)
+        audioQueue.async { [self] in
+            guard !isStarted, !isStarting else { return }
+            isStarting = true
 
+            #if os(iOS)
+            let session = AVAudioSession.sharedInstance()
+            do {
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            } catch {
+                print("[SoundRoomAudioEngine] Category fallback: \(error.localizedDescription)")
+            }
+            // iOS 27 asynchronous activation API prevents Main Thread UI hangs
+            session.activate(options: []) { [self] _, error in
+                if let error {
+                    print("[SoundRoomAudioEngine] Activation fallback: \(error.localizedDescription)")
+                }
+                audioQueue.async { [self] in
+                    self.configureAndStartEngine()
+                }
+            }
+            #else
+            configureAndStartEngine()
+            #endif
+        }
+    }
+
+    private func configureAndStartEngine() {
+        guard !isStarted else { return }
+        defer { isStarting = false }
+        do {
             let outputFormat = engine.outputNode.outputFormat(forBus: 0)
             let sampleRate = outputFormat.sampleRate > 0 ? outputFormat.sampleRate : 44100.0
+            let state = renderState
 
-            let node = AVAudioSourceNode { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
-                guard let self else { return noErr }
+            let node = AVAudioSourceNode { _, _, frameCount, audioBufferList -> OSStatus in
                 let ablPointer = UnsafeMutableAudioBufferListPointer(audioBufferList)
-
-                self.lock.lock()
-                let freq = self.currentFrequency
-                var amp = self.amplitude
-                var ph = self.phase
-                self.lock.unlock()
-
-                let phaseIncrement = (2.0 * Double.pi * freq) / sampleRate
-
                 for frame in 0..<Int(frameCount) {
-                    // Warm triangle-sine blend for pleasant guitar/synth preview
-                    let sampleVal = Float(sin(ph) * amp * 0.35)
-                    ph += phaseIncrement
-                    if ph >= 2.0 * Double.pi { ph -= 2.0 * Double.pi }
-                    // Smooth natural decay
-                    amp *= 0.99985
-                    if amp < 0.0005 { amp = 0 }
-
+                    let sampleVal = state.nextSample(sampleRate: sampleRate)
                     for buffer in ablPointer {
                         if let data = buffer.mData?.assumingMemoryBound(to: Float.self) {
                             data[frame] = sampleVal
                         }
                     }
                 }
-
-                self.lock.lock()
-                self.amplitude = amp
-                self.phase = ph
-                self.lock.unlock()
-
                 return noErr
             }
 
             sourceNode = node
             engine.attach(node)
-            engine.connect(node, to: engine.mainMixerNode, format: outputFormat)
+            // iOS 27 throwing node connection API (replaces deprecated connect(_:to:format:))
+            try engine.connectNode(node, to: engine.mainMixerNode, format: outputFormat)
+            engine.prepare()
             try engine.start()
             isStarted = true
         } catch {
@@ -715,12 +764,96 @@ final class SoundRoomAudioEngine: @unchecked Sendable {
     }
 
     func playNote(frequency: Double) {
+        renderState.trigger(frequency: frequency)
         startIfNeeded()
-        lock.lock()
-        currentFrequency = frequency
-        amplitude = 0.85
-        lock.unlock()
     }
+}
+
+// MARK: - 6B. Cross-Platform Adaptive Helpers (iOS 27.3 Primary + macOS Fallback)
+
+extension Color {
+    static var tsrGroupedBg: Color {
+        #if os(iOS)
+        Color(uiColor: .systemGroupedBackground)
+        #else
+        Color(nsColor: .windowBackgroundColor)
+        #endif
+    }
+
+    static var tsrCardBg: Color {
+        #if os(iOS)
+        Color(uiColor: .secondarySystemGroupedBackground)
+        #else
+        Color(nsColor: .controlBackgroundColor)
+        #endif
+    }
+
+    static var tsrMutedBg: Color {
+        #if os(iOS)
+        Color(uiColor: .tertiarySystemGroupedBackground)
+        #else
+        Color(nsColor: .underPageBackgroundColor)
+        #endif
+    }
+}
+
+extension ToolbarItemPlacement {
+    static var tsrLeading: ToolbarItemPlacement {
+        #if os(iOS)
+        .topBarLeading
+        #else
+        .navigation
+        #endif
+    }
+
+    static var tsrTrailing: ToolbarItemPlacement {
+        #if os(iOS)
+        .topBarTrailing
+        #else
+        .automatic
+        #endif
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func tsrInlineNavigationTitle() -> some View {
+        #if os(iOS)
+        self.navigationBarTitleDisplayMode(.inline)
+        #else
+        self
+        #endif
+    }
+
+    @ViewBuilder
+    func tsrNoAutocap() -> some View {
+        #if os(iOS)
+        self.textInputAutocapitalization(.never)
+        #else
+        self
+        #endif
+    }
+
+    @ViewBuilder
+    func tsrFullScreenModal<Content: View>(
+        isPresented: Binding<Bool>,
+        @ViewBuilder content: @escaping () -> Content
+    ) -> some View {
+        #if os(iOS)
+        self.fullScreenCover(isPresented: isPresented, content: content)
+        #else
+        self.sheet(isPresented: isPresented, content: content)
+        #endif
+    }
+}
+
+func copyToSystemClipboard(_ text: String) {
+    #if os(iOS)
+    UIPasteboard.general.string = text
+    #elseif os(macOS)
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(text, forType: .string)
+    #endif
 }
 
 // MARK: - 7. Central Observable Store & ActivityKit Manager
@@ -945,11 +1078,15 @@ final class SoundRoomStore {
 
     // MARK: ActivityKit Dynamic Island Lifecycle
 
+    var areLiveActivitiesEnabled: Bool {
+        ActivityAuthorizationInfo().areActivitiesEnabled
+    }
+
     func startOrUpdateLiveActivity(mode: SoundRoomSessionMode, title: String, subtitle: String) {
         activeLiveMode = mode
 
         guard ActivityAuthorizationInfo().areActivitiesEnabled else {
-            showToast("Enable Live Activities in iOS Settings to pin to Dynamic Island")
+            showToast("Add NSSupportsLiveActivities = YES in Target Info")
             return
         }
 
@@ -965,11 +1102,17 @@ final class SoundRoomStore {
             startedAt: .now
         )
 
-        if let existing = activeLiveActivity {
+        if let existing = activeLiveActivity, existing.activityState == .active {
             Task {
                 await existing.update(ActivityContent(state: contentState, staleDate: nil))
             }
         } else {
+            activeLiveActivity = nil
+            // End any orphaned activities from prior runs before starting a fresh one
+            for stale in Activity<SoundRoomActivityAttributes>.activities {
+                Task { await stale.end(nil, dismissalPolicy: .immediate) }
+            }
+
             let attributes = SoundRoomActivityAttributes(
                 hostHandle: persona.handle,
                 childSafeRoom: persona.isChildAccount
@@ -982,8 +1125,8 @@ final class SoundRoomStore {
                 )
                 activeLiveActivity = activity
             } catch {
-                showToast("Live Activity preview ready (Add Widget Extension target)")
-                print("[ActivityKit] Request note: \(error.localizedDescription)")
+                showToast("Live Activity error: \(error.localizedDescription)")
+                print("[ActivityKit] Request error: \(error.localizedDescription)")
             }
         }
     }
@@ -1012,27 +1155,30 @@ final class SoundRoomStore {
 
     private func observeDynamicIslandIntents() {
         NotificationCenter.default.addObserver(forName: .soundRoomTogglePause, object: nil, queue: .main) { [weak self] _ in
+            guard let store = self else { return }
             Task { @MainActor in
-                guard let self else { return }
-                if self.activeLiveMode == .practice {
-                    self.isPracticePlaying.toggle()
-                    if self.isPracticePlaying { self.startPracticeLoop() } else { self.practiceLoopTask?.cancel() }
+                if store.activeLiveMode == .practice {
+                    store.isPracticePlaying.toggle()
+                    if store.isPracticePlaying { store.startPracticeLoop() } else { store.practiceLoopTask?.cancel() }
                 }
             }
         }
         NotificationCenter.default.addObserver(forName: .soundRoomToggleMute, object: nil, queue: .main) { [weak self] _ in
+            guard let store = self else { return }
             Task { @MainActor in
-                self?.openMicMuted.toggle()
+                store.openMicMuted.toggle()
             }
         }
         NotificationCenter.default.addObserver(forName: .soundRoomSendApplause, object: nil, queue: .main) { [weak self] _ in
+            guard let store = self else { return }
             Task { @MainActor in
-                self?.openMicClaps += 1
+                store.openMicClaps += 1
             }
         }
         NotificationCenter.default.addObserver(forName: .soundRoomEndSession, object: nil, queue: .main) { [weak self] _ in
+            guard let store = self else { return }
             Task { @MainActor in
-                self?.endLiveActivity()
+                store.endLiveActivity()
             }
         }
     }
@@ -1041,10 +1187,11 @@ final class SoundRoomStore {
 
     func handleDeepLink(_ url: URL) {
         guard url.scheme == "thesoundroom" else { return }
-        if url.path.contains("Practice") {
+        let path = url.path.lowercased()
+        if path.contains("practice") {
             selectedTab = .learning
             learningPath = [.practiceRoom]
-        } else if url.path.contains("Open") {
+        } else if path.contains("open") {
             selectedTab = .openMic
         } else {
             selectedTab = .lobby
@@ -1164,7 +1311,7 @@ struct RootSoundRoomView: View {
             ArcadeGameSheet(game: game)
                 .presentationDetents([.medium])
         }
-        .fullScreenCover(isPresented: $bindableStore.showingOnboarding) {
+        .tsrFullScreenModal(isPresented: $bindableStore.showingOnboarding) {
             OnboardingAndTourView()
         }
     }
@@ -1248,7 +1395,7 @@ struct SoundRoomProfileToolbar: ToolbarContent {
     @Environment(SoundRoomStore.self) private var store
 
     var body: some ToolbarContent {
-        ToolbarItem(placement: .topBarTrailing) {
+        ToolbarItem(placement: .tsrTrailing) {
             Button {
                 store.showingProfile = true
             } label: {
@@ -1301,7 +1448,7 @@ struct LobbyView: View {
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 12)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .background(Color.tsrCardBg, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                     }
                     .buttonStyle(.plain)
 
@@ -1447,7 +1594,7 @@ struct LobbyView: View {
                             }
                             .padding(16)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                            .background(Color.tsrCardBg, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                         }
                         .buttonStyle(.plain)
                     }
@@ -1455,9 +1602,9 @@ struct LobbyView: View {
             }
             .padding(20)
         }
-        .background(Color(.systemGroupedBackground))
+        .background(Color.tsrGroupedBg)
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
+            ToolbarItem(placement: .tsrLeading) {
                 Menu {
                     Button("Replay Onboarding & Tour", systemImage: "sparkles") {
                         store.showingOnboarding = true
@@ -1511,7 +1658,7 @@ struct ForumView: View {
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 10)
                                 .background(
-                                    selected ? Color.indigo : Color(.secondarySystemGroupedBackground),
+                                    selected ? Color.indigo : Color.tsrCardBg,
                                     in: RoundedRectangle(cornerRadius: 16, style: .continuous)
                                 )
                                 .foregroundStyle(selected ? .white : .primary)
@@ -1547,7 +1694,7 @@ struct ForumView: View {
                                     .foregroundStyle(.secondary)
                             }
                             .frame(width: 56, height: 56)
-                            .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .background(Color.tsrMutedBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 6) {
@@ -1558,7 +1705,7 @@ struct ForumView: View {
                                         .font(.system(size: 10, weight: .semibold))
                                         .padding(.horizontal, 7)
                                         .padding(.vertical, 2)
-                                        .background(Color(.tertiarySystemGroupedBackground), in: Capsule())
+                                        .background(Color.tsrMutedBg, in: Capsule())
                                 }
                                 Text(post.title)
                                     .font(.subheadline.weight(.semibold))
@@ -1573,16 +1720,16 @@ struct ForumView: View {
                             Spacer(minLength: 0)
                         }
                         .padding(12)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .background(Color.tsrCardBg, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(20)
         }
-        .background(Color(.systemGroupedBackground))
+        .background(Color.tsrGroupedBg)
         .navigationTitle("Forum")
-        .navigationBarTitleDisplayMode(.inline)
+        .tsrInlineNavigationTitle()
         .toolbar { SoundRoomProfileToolbar() }
     }
 
@@ -1610,9 +1757,9 @@ struct OpenMicView: View {
                 skillSelectorView
             }
         }
-        .background(Color(.systemGroupedBackground))
+        .background(Color.tsrGroupedBg)
         .navigationTitle("Open Mic")
-        .navigationBarTitleDisplayMode(.inline)
+        .tsrInlineNavigationTitle()
         .toolbar { SoundRoomProfileToolbar() }
     }
 
@@ -1664,7 +1811,7 @@ struct OpenMicView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 22)
                         .padding(.horizontal, 16)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        .background(Color.tsrCardBg, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                     }
                     .buttonStyle(.plain)
                 }
@@ -1772,7 +1919,7 @@ struct OpenMicView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(16)
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .background(Color.tsrCardBg, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
         }
         .padding(20)
     }
@@ -1801,7 +1948,7 @@ struct LearningCornerView: View {
                                 .font(.title2)
                                 .foregroundStyle(.indigo)
                                 .frame(width: 48, height: 48)
-                                .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .background(Color.tsrMutedBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(item.title)
@@ -1817,16 +1964,16 @@ struct LearningCornerView: View {
                                 .foregroundStyle(.tertiary)
                         }
                         .padding(18)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        .background(Color.tsrCardBg, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(20)
         }
-        .background(Color(.systemGroupedBackground))
+        .background(Color.tsrGroupedBg)
         .navigationTitle("The Learning Corner")
-        .navigationBarTitleDisplayMode(.inline)
+        .tsrInlineNavigationTitle()
         .toolbar { SoundRoomProfileToolbar() }
     }
 }
@@ -1950,7 +2097,7 @@ struct PracticeRoomView: View {
                                         Text(step.fret)
                                             .font(.headline.monospaced())
                                             .frame(width: 30, height: 30)
-                                            .background(isCurrent ? Color.indigo : Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
+                                            .background(isCurrent ? Color.indigo : Color.tsrMutedBg, in: RoundedRectangle(cornerRadius: 8))
                                             .foregroundStyle(isCurrent ? .white : .primary)
                                         Text(step.label)
                                             .font(.caption2.weight(.bold))
@@ -1964,7 +2111,7 @@ struct PracticeRoomView: View {
                     }
                 }
                 .padding(16)
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .background(Color.tsrCardBg, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
 
                 // Sheet / Tabs Buttons (Exact Match to Practice Room.jpg)
                 HStack(spacing: 12) {
@@ -1980,7 +2127,7 @@ struct PracticeRoomView: View {
                                 .font(.headline)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 14)
-                                .background(selected ? Color.indigo : Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                                .background(selected ? Color.indigo : Color.tsrCardBg, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                                 .foregroundStyle(selected ? .white : .primary)
                         }
                         .buttonStyle(.plain)
@@ -2016,15 +2163,15 @@ struct PracticeRoomView: View {
                         .font(.subheadline.weight(.semibold))
                 }
                 .padding(16)
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .background(Color.tsrCardBg, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
             }
             .padding(20)
         }
-        .background(Color(.systemGroupedBackground))
+        .background(Color.tsrGroupedBg)
         .navigationTitle("Practice Room")
-        .navigationBarTitleDisplayMode(.inline)
+        .tsrInlineNavigationTitle()
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .tsrTrailing) {
                 Button {
                     store.showingEQSheet = true
                 } label: {
@@ -2067,16 +2214,16 @@ struct LessonsView: View {
                                 .tint(.indigo)
                         }
                         .padding(18)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        .background(Color.tsrCardBg, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(20)
         }
-        .background(Color(.systemGroupedBackground))
+        .background(Color.tsrGroupedBg)
         .navigationTitle("Lessons")
-        .navigationBarTitleDisplayMode(.inline)
+        .tsrInlineNavigationTitle()
         .toolbar { SoundRoomProfileToolbar() }
     }
 }
@@ -2116,7 +2263,7 @@ struct ArcadeView: View {
                                 .font(.title2)
                                 .foregroundStyle(.indigo)
                                 .frame(width: 48, height: 48)
-                                .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .background(Color.tsrMutedBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(game.rawValue)
@@ -2135,16 +2282,16 @@ struct ArcadeView: View {
                                 .foregroundStyle(.indigo)
                         }
                         .padding(18)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        .background(Color.tsrCardBg, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(20)
         }
-        .background(Color(.systemGroupedBackground))
+        .background(Color.tsrGroupedBg)
         .navigationTitle("Arcade")
-        .navigationBarTitleDisplayMode(.inline)
+        .tsrInlineNavigationTitle()
         .toolbar { SoundRoomProfileToolbar() }
     }
 }
@@ -2201,26 +2348,26 @@ struct LyricGeneratorView: View {
                     }
 
                     Button {
-                        UIPasteboard.general.string = prompt.lines.joined(separator: "\n")
+                        copyToSystemClipboard(prompt.lines.joined(separator: "\n"))
                         store.showToast("Lyrics copied to clipboard!")
                     } label: {
                         Label("Copy", systemImage: "doc.on.doc")
                             .font(.subheadline.weight(.bold))
                             .padding(.horizontal, 18)
                             .padding(.vertical, 12)
-                            .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .background(Color.tsrMutedBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     }
                 }
             }
             .padding(20)
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .background(Color.tsrCardBg, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
 
             Spacer()
         }
         .padding(20)
-        .background(Color(.systemGroupedBackground))
+        .background(Color.tsrGroupedBg)
         .navigationTitle("Lyric Generator")
-        .navigationBarTitleDisplayMode(.inline)
+        .tsrInlineNavigationTitle()
     }
 }
 
@@ -2247,12 +2394,12 @@ struct RandomSongView: View {
                         .font(.caption.weight(.bold))
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .background(Color(.tertiarySystemGroupedBackground), in: Capsule())
+                        .background(Color.tsrMutedBg, in: Capsule())
                     Text("\(bpm) BPM")
                         .font(.caption.weight(.bold))
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .background(Color(.tertiarySystemGroupedBackground), in: Capsule())
+                        .background(Color.tsrMutedBg, in: Capsule())
                 }
                 Text(twist)
                     .font(.subheadline)
@@ -2285,14 +2432,14 @@ struct RandomSongView: View {
                 }
             }
             .padding(22)
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .background(Color.tsrCardBg, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
 
             Spacer()
         }
         .padding(20)
-        .background(Color(.systemGroupedBackground))
+        .background(Color.tsrGroupedBg)
         .navigationTitle("Random Song")
-        .navigationBarTitleDisplayMode(.inline)
+        .tsrInlineNavigationTitle()
     }
 }
 
@@ -2367,7 +2514,7 @@ struct DiscoverView: View {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(.secondary)
                     TextField("Search", text: $bindableStore.discoverQuery)
-                        .textInputAutocapitalization(.never)
+                        .tsrNoAutocap()
                     Button {
                         withAnimation(.snappy) { store.discoverDropdownExpanded.toggle() }
                     } label: {
@@ -2377,7 +2524,7 @@ struct DiscoverView: View {
                     }
                 }
                 .padding(14)
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .background(Color.tsrCardBg, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
 
                 if store.discoverDropdownExpanded && store.discoverQuery.isEmpty {
                     VStack(spacing: 0) {
@@ -2397,7 +2544,7 @@ struct DiscoverView: View {
                             store.selectedTab = .learning
                         }
                     }
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .background(Color.tsrCardBg, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                     .padding(.leading, 32)
                 } else {
                     VStack(alignment: .leading, spacing: 10) {
@@ -2428,16 +2575,16 @@ struct DiscoverView: View {
                                 .foregroundStyle(.white)
                             }
                             .padding(14)
-                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .background(Color.tsrCardBg, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                         }
                     }
                 }
             }
             .padding(20)
         }
-        .background(Color(.systemGroupedBackground))
+        .background(Color.tsrGroupedBg)
         .navigationTitle("Discover")
-        .navigationBarTitleDisplayMode(.inline)
+        .tsrInlineNavigationTitle()
         .toolbar { SoundRoomProfileToolbar() }
     }
 
@@ -2447,7 +2594,7 @@ struct DiscoverView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                (Text(prefix) + Text(bold).bold() + Text(suffix))
+                Text("\(prefix)\(Text(bold).bold())\(suffix)")
                     .font(.caption)
                     .foregroundStyle(.primary)
                 Spacer()
@@ -2500,17 +2647,17 @@ struct ProfileView: View {
                                 .font(.caption2.weight(.semibold))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
-                                .background(Color(.tertiarySystemGroupedBackground), in: Capsule())
+                                .background(Color.tsrMutedBg, in: Capsule())
                             Text(store.userSkillPref)
                                 .font(.caption2.weight(.semibold))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
-                                .background(Color(.tertiarySystemGroupedBackground), in: Capsule())
+                                .background(Color.tsrMutedBg, in: Capsule())
                         }
                     }
                     .padding(14)
                     .frame(maxWidth: .infinity, minHeight: 140, alignment: .leading)
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                    .background(Color.tsrCardBg, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
                 }
 
                 // iOS 27 Child Safety & Family Room Card
@@ -2560,7 +2707,7 @@ struct ProfileView: View {
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 26)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        .background(Color.tsrCardBg, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                     }
                     .buttonStyle(.plain)
                 }
@@ -2592,7 +2739,7 @@ struct ProfileView: View {
                                     .foregroundStyle(.indigo)
                             }
                             .padding(16)
-                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                            .background(Color.tsrCardBg, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                         }
                         .buttonStyle(.plain)
                     }
@@ -2600,12 +2747,12 @@ struct ProfileView: View {
             }
             .padding(20)
         }
-        .background(Color(.systemGroupedBackground))
+        .background(Color.tsrGroupedBg)
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
+            ToolbarItem(placement: .tsrLeading) {
                 Button("Done") { dismiss() }
             }
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .tsrTrailing) {
                 Button("Sign-Out") {
                     dismiss()
                     store.showingOnboarding = true
@@ -2731,7 +2878,7 @@ struct OnboardingAndTourView: View {
             }
         }
         .padding(28)
-        .background(Color(.systemGroupedBackground))
+        .background(Color.tsrGroupedBg)
     }
 }
 
@@ -2798,7 +2945,7 @@ struct ForumPostDetailSheet: View {
                         }
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+                        .background(Color.tsrCardBg, in: RoundedRectangle(cornerRadius: 14))
                     }
 
                     HStack {
@@ -2942,7 +3089,7 @@ struct AudioEQSheetView: View {
                             .font(.caption.weight(.bold))
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 10)
-                            .background(store.eqPreset == preset ? Color.indigo : Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                            .background(store.eqPreset == preset ? Color.indigo : Color.tsrCardBg, in: RoundedRectangle(cornerRadius: 12))
                             .foregroundStyle(store.eqPreset == preset ? .white : .primary)
                     }
                     .buttonStyle(.plain)
@@ -3014,7 +3161,7 @@ struct ChildSafetySheetView: View {
                 .foregroundStyle(.green)
         }
         .padding(12)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+        .background(Color.tsrCardBg, in: RoundedRectangle(cornerRadius: 14))
     }
 }
 
@@ -3098,7 +3245,7 @@ struct ArcadeGameSheet: View {
                 .font(.subheadline.weight(.bold))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(14)
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+                .background(Color.tsrCardBg, in: RoundedRectangle(cornerRadius: 14))
         }
         .buttonStyle(.plain)
     }
